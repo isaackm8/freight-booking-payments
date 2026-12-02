@@ -6,6 +6,7 @@ const NAV = [
   { to: '/virtual-card', name: 'Virtual Card' },
   { to: '/review-queue', name: 'Review queue' },
   { to: '/shipments', name: 'All Shipments' },
+  { to: '/about', name: 'About' },
 ];
 
 export function Layout() {

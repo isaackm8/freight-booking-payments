@@ -11,6 +11,7 @@ import { WhyCashBridge } from './pages/WhyCashBridge.tsx';
 import { AuditLog } from './pages/AuditLog.tsx';
 import { ReviewQueue } from './pages/ReviewQueue.tsx';
 import { VirtualCard } from './pages/VirtualCard.tsx';
+import { About } from './pages/About.tsx';
 
 // The home address opens the story. The shipment list used to live at "/", so an old list link
 // with filters (e.g. /?decision=held_for_review) goes to /shipments with the same filters.
@@ -39,6 +40,7 @@ createRoot(document.getElementById('root')!).render(
           <Route path="why-cashbridge" element={<WhyCashBridge />} />
           <Route path="audit-log" element={<AuditLog />} />
           <Route path="review-queue" element={<ReviewQueue />} />
+          <Route path="about" element={<About />} />
           {/* The page was called Dashboard at first; keep old links working. */}
           <Route path="dashboard" element={<Navigate to="/cash-flow-hub" replace />} />
           {/* How it works became part of Why CashBridge. */}
