@@ -33,11 +33,17 @@ function useRates() {
   return [rates, setRates] as const;
 }
 
-// The estimates for one paid load, in cents (unrounded until shown).
+// The cost of paying one load's carrier within hours, two ways, in cents (unrounded until shown).
+// Today: borrow the cash for the same days and match the invoice by hand.
+// With the card: the forwarder's share of the fee, plus a manual touch only if the load was held and released.
 function valueOf(r: PaymentValueRow, rates: Rates) {
+  const touch = rates.processOn ? rates.touchUsd * 100 : 0;
   const borrowing = (r.amount_cents * r.days_funded * rates.borrowingPct) / 100 / 365;
-  const process = rates.processOn && r.automatic ? rates.touchUsd * 100 : 0;
-  return { borrowing, process, net: borrowing + process - r.forwarder_fee_cents };
+  const todayProcess = touch;
+  const cardProcess = r.automatic ? 0 : touch;
+  const today = borrowing + todayProcess;
+  const card = r.forwarder_fee_cents + cardProcess;
+  return { borrowing, todayProcess, cardProcess, today, card, saves: today - card };
 }
 
 const FEE_MODEL_LABELS: Record<string, string> = {
@@ -107,42 +113,41 @@ export function VirtualCard() {
 function ValueSection({ data, rates, setRates }: { data: PaymentsResponse; rates: Rates; setRates: (r: Rates) => void }) {
   const rows = data.value.rows;
   const totals = useMemo(() => {
-    let borrowing = 0, process = 0, fees = 0, days = 0;
+    const t = { borrowing: 0, todayProcess: 0, cardProcess: 0, fees: 0, today: 0, card: 0, days: 0 };
     for (const r of rows) {
       const v = valueOf(r, rates);
-      borrowing += v.borrowing;
-      process += v.process;
-      fees += r.forwarder_fee_cents;
-      days += r.days_funded;
+      t.borrowing += v.borrowing;
+      t.todayProcess += v.todayProcess;
+      t.cardProcess += v.cardProcess;
+      t.fees += r.forwarder_fee_cents;
+      t.today += v.today;
+      t.card += v.card;
+      t.days += r.days_funded;
     }
-    return { borrowing, process, fees, net: borrowing + process - fees, avgDays: rows.length ? days / rows.length : 0 };
+    return { ...t, saves: t.today - t.card, avgDays: rows.length ? t.days / rows.length : 0 };
   }, [rows, rates]);
   const autoCount = rows.filter((r) => r.automatic).length;
 
   return (
     <section aria-labelledby="value-heading" className="space-y-4">
       <div>
-        <h2 id="value-heading" className="text-xl font-bold tracking-tight">Value gained per transaction</h2>
+        <h2 id="value-heading" className="text-xl font-bold tracking-tight">Which costs less: borrowing or the card?</h2>
         <p className="mt-1 max-w-3xl text-sm text-stone-600">
-          Compared with <strong>paying carriers same day from your own cash</strong> (for example, quick pay). With CashBridge
-          the carrier is still paid within hours, but the card funds it until the bill is due. All figures are estimates.
+          Two ways to pay carriers within hours of delivery, for the same {rows.length} loads and the same days. Borrow the cash
+          and match each invoice by hand, or put the payment on the Mastercard virtual card. You don’t do both. All figures are estimates.
         </p>
       </div>
 
-      <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+      <div className="grid gap-4 sm:grid-cols-2">
         <Stat label="Working capital available now" value={money(data.value.working_capital_now_cents)}
           sub={`carrier payments on the card, not yet due · as of ${day(data.as_of)}`}
           tip="Carrier payments charged to the card on or before the demo’s now whose card bill isn’t due yet. Without the card, this cash would already have left your account." />
         <Stat label="Average days funded per shipment" value={`${totals.avgDays.toFixed(1)} days`}
           sub={`across ${rows.length} paid loads`}
           tip="Days funded by card = card bill due date − date paid to carrier, averaged over paid loads." />
-        <Stat label="Borrowing cost avoided" value={money(Math.round(totals.borrowing))}
-          sub={`estimate at ${rates.borrowingPct}% a year (${rateTag(rates.borrowingPct, PLACEHOLDERS.borrowingPct)})`}
-          tip="Amount × days funded × borrowing rate ÷ 365, summed over paid loads: what borrowing the same cash for the same days would have cost." />
-        <Stat label="Net value after fees" value={money(Math.round(totals.net))} emphasis
-          sub={`${money(Math.round(totals.borrowing))} borrowing${rates.processOn ? ` + ${money(Math.round(totals.process))} process` : ''} − ${money(totals.fees)} your fee share`}
-          tip="Net value = borrowing cost avoided + process savings − your share of the CashBridge fee. An estimate." />
       </div>
+
+      <Comparison totals={totals} rates={rates} loads={rows.length} autoCount={autoCount} feeModel={data.payer.fee_model} />
 
       <div className="grid gap-4 lg:grid-cols-[2fr_1fr]">
         <Card title="Card-funded working capital outstanding">
@@ -158,14 +163,67 @@ function ValueSection({ data, rates, setRates }: { data: PaymentsResponse; rates
 
       <p className="text-xs text-stone-500">
         Against today’s net-30 terms, your cash stays put only about 2 days longer (the card bill is due about 32 days after the
-        carrier is paid, versus 30 today); the gain is paying carriers same day without using your own cash. Process savings count
-        loads paid automatically, with no manual match. Estimates on synthetic data with illustrative pricing.
+        carrier is paid, versus 30 today); the gain is paying carriers same day without using your own cash. Processing cost assumes
+        every invoice is matched by hand today; with the card, only held loads are reviewed by hand. Estimates on synthetic data with illustrative pricing.
       </p>
     </section>
   );
 }
 
 const rateTag = (value: number, placeholder: number) => (value === placeholder ? 'placeholder' : 'your rate');
+
+// The two buckets side by side, then which one costs less.
+function Comparison({ totals: t, rates, loads, autoCount, feeModel }: {
+  totals: { borrowing: number; todayProcess: number; cardProcess: number; fees: number; today: number; card: number; saves: number };
+  rates: Rates; loads: number; autoCount: number; feeModel: string;
+}) {
+  const manual = loads - autoCount;
+  const off = !rates.processOn;
+  const cardWins = t.saves >= 0;
+  const cents = (c: number) => money(Math.round(c));
+  return (
+    <div className="grid gap-4 md:grid-cols-[1fr_1fr_auto]">
+      <Bucket title="Today: borrow and match by hand" total={cents(t.today)} highlight={!cardWins} rows={[
+        ['Borrowing cost', cents(t.borrowing), `${rates.borrowingPct}% a year (${rateTag(rates.borrowingPct, PLACEHOLDERS.borrowingPct)}) for the same days the card funds`],
+        ['Processing cost', off ? 'not counted' : cents(t.todayProcess), off ? 'turned off in Rates' : `${loads} loads matched by hand × $${rates.touchUsd}`],
+      ]} />
+      <Bucket title="With the Mastercard virtual card" total={cents(t.card)} highlight={cardWins} rows={[
+        ['Your fee share', money(t.fees), `CashBridge fee, ${FEE_MODEL_LABELS[feeModel]?.toLowerCase() ?? feeModel} fee model`],
+        ['Processing cost', off ? 'not counted' : cents(t.cardProcess), off ? 'turned off in Rates' : manual === 0 ? `all ${autoCount} loads paid automatically, none matched by hand` : `${manual} held load${manual === 1 ? '' : 's'} reviewed by hand × $${rates.touchUsd}; ${autoCount} paid automatically`],
+      ]} />
+      <div className={`flex flex-col justify-center rounded-2xl p-5 md:w-56 ${cardWins ? 'bg-ink text-white' : 'bg-white ring-1 ring-stone-200'}`}>
+        <div className={`text-sm ${cardWins ? 'text-stone-300' : 'text-stone-600'}`}>{cardWins ? 'The card costs less by' : 'Borrowing costs less by'}</div>
+        <div className="mt-1 text-3xl font-bold tracking-tight tabular-nums">{cents(Math.abs(t.saves))}</div>
+        <p className={`mt-1 text-xs ${cardWins ? 'text-stone-400' : 'text-stone-500'}`}>
+          {cents(t.today)} today − {cents(t.card)} with the card
+        </p>
+      </div>
+    </div>
+  );
+}
+
+function Bucket({ title, total, rows, highlight }: { title: string; total: string; rows: [string, string, string][]; highlight: boolean }) {
+  return (
+    <div className={`rounded-2xl bg-white p-5 shadow-sm ${highlight ? 'ring-2 ring-ink' : 'ring-1 ring-stone-200'}`}>
+      <h3 className="text-xs font-semibold uppercase tracking-wide text-stone-500">{title}</h3>
+      <dl className="mt-3 space-y-2 text-sm">
+        {rows.map(([k, v, note]) => (
+          <div key={k}>
+            <div className="flex items-baseline justify-between gap-3">
+              <dt className="text-stone-700">{k}</dt>
+              <dd className="font-semibold tabular-nums">{v}</dd>
+            </div>
+            <p className="text-xs text-stone-500">{note}</p>
+          </div>
+        ))}
+        <div className="flex items-baseline justify-between gap-3 border-t border-stone-200 pt-2">
+          <dt className="font-semibold">Total cost</dt>
+          <dd className="text-2xl font-bold tracking-tight tabular-nums">{total}</dd>
+        </div>
+      </dl>
+    </div>
+  );
+}
 
 function RatesPanel({ rates, setRates, autoCount }: { rates: Rates; setRates: (r: Rates) => void; autoCount: number }) {
   const isPlaceholder = rates.borrowingPct === PLACEHOLDERS.borrowingPct && rates.touchUsd === PLACEHOLDERS.touchUsd && rates.processOn;
@@ -200,7 +258,7 @@ function RatesPanel({ rates, setRates, autoCount }: { rates: Rates; setRates: (r
           <label className="mt-2 flex items-center gap-2">
             <input type="checkbox" checked={rates.processOn} onChange={(e) => setRates({ ...rates, processOn: e.target.checked })}
               className="h-4 w-4 accent-accent" />
-            <span>Count process savings ({autoCount} loads paid automatically)</span>
+            <span>Count processing cost ({autoCount} of these loads were paid automatically)</span>
           </label>
         </div>
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-stone-100 pt-3 text-xs text-stone-500">
@@ -236,9 +294,9 @@ function ValueTable({ rows, rates, customerTerms }: { rows: PaymentValueRow[]; r
               <th className="py-1.5 pr-3">Card bill due</th>
               <th className="py-1.5 pr-3">Customer pays (est.)</th>
               <th className="py-1.5 pr-3 text-right">Days funded</th>
-              <th className="py-1.5 pr-3 text-right">Borrowing avoided</th>
-              <th className="py-1.5 pr-3 text-right">Your fee share</th>
-              <th className="py-1.5 text-right">Net value</th>
+              <th className="py-1.5 pr-3 text-right">Cost today</th>
+              <th className="py-1.5 pr-3 text-right">Cost with card</th>
+              <th className="py-1.5 text-right">Card saves</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-stone-100">
@@ -265,9 +323,9 @@ function ValueTable({ rows, rates, customerTerms }: { rows: PaymentValueRow[]; r
                     <td className="whitespace-nowrap py-2 pr-3">{day(r.statement_due_date)}</td>
                     <td className="whitespace-nowrap py-2 pr-3 text-stone-600">{day(r.expected_customer_payment_date)}</td>
                     <td className="whitespace-nowrap py-2 pr-3 text-right tabular-nums">{r.days_funded}</td>
-                    <td className="whitespace-nowrap py-2 pr-3 text-right tabular-nums">{money(Math.round(v.borrowing))}</td>
-                    <td className="whitespace-nowrap py-2 pr-3 text-right tabular-nums">{money(r.forwarder_fee_cents)}</td>
-                    <td className="whitespace-nowrap py-2 text-right font-semibold tabular-nums">{money(Math.round(v.net))}</td>
+                    <td className="whitespace-nowrap py-2 pr-3 text-right tabular-nums">{money(Math.round(v.today))}</td>
+                    <td className="whitespace-nowrap py-2 pr-3 text-right tabular-nums">{money(Math.round(v.card))}</td>
+                    <td className={`whitespace-nowrap py-2 text-right font-semibold tabular-nums ${v.saves < 0 ? 'text-red-700' : ''}`}>{money(Math.round(v.saves))}</td>
                   </tr>
                   {isOpen && (
                     <tr className="bg-canvas">
@@ -276,12 +334,20 @@ function ValueTable({ rows, rates, customerTerms }: { rows: PaymentValueRow[]; r
                         <dl className="grid gap-x-6 gap-y-1 sm:grid-cols-[auto_1fr]">
                           <dt className="font-medium">Days funded</dt>
                           <dd>card bill due {day(r.statement_due_date)} − paid to carrier {day(r.paid_to_carrier_ts)} = <strong>{r.days_funded} days</strong></dd>
-                          <dt className="font-medium">Borrowing cost avoided</dt>
-                          <dd>{money(r.amount_cents)} × {r.days_funded} days × {rates.borrowingPct}% ÷ 365 = <strong>{money(Math.round(v.borrowing))}</strong> ({rateTag(rates.borrowingPct, PLACEHOLDERS.borrowingPct)})</dd>
-                          <dt className="font-medium">Process savings</dt>
-                          <dd>{!rates.processOn ? 'turned off' : r.automatic ? <>paid automatically: 1 touch × ${rates.touchUsd} = <strong>{money(v.process)}</strong></> : 'released after review, so it was touched by hand: $0'}</dd>
-                          <dt className="font-medium">Net value</dt>
-                          <dd>{money(Math.round(v.borrowing))} + {money(v.process)} − {money(r.forwarder_fee_cents)} fee share = <strong>{money(Math.round(v.net))}</strong></dd>
+                          <dt className="font-medium">Cost today</dt>
+                          <dd>
+                            borrowing {money(r.amount_cents)} × {r.days_funded} days × {rates.borrowingPct}% ÷ 365 = {money(Math.round(v.borrowing))} ({rateTag(rates.borrowingPct, PLACEHOLDERS.borrowingPct)})
+                            {' '}+ processing {rates.processOn ? `1 manual match × $${rates.touchUsd} = ${money(v.todayProcess)}` : 'not counted'}
+                            {' '}= <strong>{money(Math.round(v.today))}</strong>
+                          </dd>
+                          <dt className="font-medium">Cost with card</dt>
+                          <dd>
+                            your fee share {money(r.forwarder_fee_cents)}
+                            {' '}+ processing {!rates.processOn ? 'not counted' : r.automatic ? 'paid automatically, $0' : `held and reviewed by hand × $${rates.touchUsd} = ${money(v.cardProcess)}`}
+                            {' '}= <strong>{money(Math.round(v.card))}</strong>
+                          </dd>
+                          <dt className="font-medium">Card saves</dt>
+                          <dd>{money(Math.round(v.today))} − {money(Math.round(v.card))} = <strong>{money(Math.round(v.saves))}</strong></dd>
                           <dt className="font-medium">Customer pays (est.)</dt>
                           <dd>delivery + your {customerTerms}-day customer terms; shown for context, not in the formula</dd>
                         </dl>
